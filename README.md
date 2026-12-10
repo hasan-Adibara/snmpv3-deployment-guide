@@ -73,6 +73,65 @@ For the operator assessing SNMP, each technique has a distinct price. Community 
 
 Each stage has a signature failure, and the wrong recovery erases the control. The collector loses data after the view scoping: the view excluded an OID family the dashboards actually used (commonly the HC interface counters under 1.3.6.1.2.1.31 or a vendor subtree) -- the wrong recovery is widening the view to the whole MIB "for now," which permanently repeals the scoping; the right one is adding the missing subtree deliberately, with the same review that created the first views. The engine ID changes (device RMA, image upgrade, `snmp-server engineID` reconfig) and every user stops authenticating: that is key localization working -- the localized keys no longer match -- and the wrong recovery is recreating users with weaker passphrases "to get it working"; the right one is redeploying the user records from config management, which also forces the fleet to stop sharing engine-ID patterns. And the assessor-side failure: `snmpwalk` times out on an agent that `snmpstatus` reached -- usually a rate limiter or agentx CPU limit doing its job, and the wrong recovery is cranking probe rate at a production device. Every one of these failures is information; the operator who reads the failure instead of fighting it finishes with a better report than the one the attack would have produced.
 
+## The dialectic: the strongest defense, honestly stated, then attacked
+
+Give the protocol its due. A correctly deployed SNMPv3 agent is a genuinely hardened service: authPriv with SHA-2 and AES-256, keys localized per engine, VACM views scoped to read-only subtrees, source ACLs to the NMS, v2c disabled. Against it, replay is dead (the boots/time window kills captured PDUs), injection is dead (every PDU carries an HMAC), passive reading is dead (the scopedPDU is AES-encrypted).
+
+The bypass evolution, in the order it happens. First crack: RFC 3414 forces agents to answer unauthenticated discovery -- a noAuthNoPriv request returns the engineID (usmStatsUnknownEngineIDs), so an attacker maps every SNMP presence in a /24 without tripping an authentication failure. Second crack: key localization itself. The stored key is HMAC(passphrase || engineID), so offline dictionary attacks against captured authPriv traffic are purely a function of passphrase entropy -- passphrases typed by hand in 2010 fall to a GPU rig in hours,. Third crack, the one that wins most engagements: the collector, which holds every agent's v3 credentials, frequently reversible, with monitoring users almost never scoped per-agent.
+
+## End-to-end trace: one GET, from polling cycle to response
+
+Follow one artifact: the NMS polls sysDescr.0 (1.3.6.1.2.1.1.1.0) from agent 10.90.0.5 as user snmpmon, authPriv.
+
+1. Discovery, "unauthenticated -> engine-bound": a
+2. Time discovery, "engine-bound -> clock-synced": a second GET returns engineBoots and engineTime; both sides agree on the replay window.
+3. Key localization, "passphrase -> per-engine key": the NMS computes localized keys as HMAC over passphrase and engineID, entirely off the wire.
+4. PDU construction, "plaintext object -> protected message": the GET becomes a scopedPDU, AES-128-CBC encrypted with a fresh 64-bit salt.
+5. The wire, "message -> datagram": one UDP 161 datagram; an on-path attacker sees nothing but entropy.
+6. Replay check, "datagram -> timed message": boots and time versus local clock; outside the window means usmStatsNotInTimeWindows and discard.
+7. Authentication, "timed -> authenticated": HMAC verified against the localized key.
+8. Decryption, "authenticated -> readable": the salt expands the privacy key; the scopedPDU decrypts.
+9. Authorization, "readable -> permitted": VACM checks whether 1.3.6.1.2.1.1 is in MON-GRP's view; a user scoped to ifTable only dies here with an authorizationError.
+10. Response, "permitted -> answered": the response scopedPDU is encrypted, HMACed, and sent back.
+
+
+
+## The same weakness, three tiers of attacker
+
+A script kiddie runs onesixtyone against the internal /24 with "public" and vendor defaults in the list, walks whatever answers with snmpwalk -v 2c. Defenders see a burst of UDP 161 from one source, authenticationFailure traps if armed, and.
+
+An organized intrusion set never scans SNMP. They harvest config files on the first foothold -- the NMS's snmp.ini, Ansible group_vars holding snmpmon credentials -- then speak perfect v3 to exactly the agents already being polled, from the collector's own IP. The tell is semantic: a poll of ipRouteTable from a source that normally only reads interface counters.
+
+The advanced actor does not attack the protocol at all: they read the collector's credential store and walk away -- no SNMP request was crafted, only a file copy, so no SNMP event exists. Kiddies generate volume, intrusion sets generate semantic anomalies, the top tier generates nothing -- detection built on volume thresholds misses the only adversary that matters.
+
+## A detection rule, with its false-positive budget
+
+The near-zero-FP rule I deploy in Sigma against Zeek's snmp.log -- the post-cutover v2c tripwire:
+
+```yaml
+title: SNMPv2c Traffic After Migration Cutover
+id: 4c1e7d92-8f3b-4a55-9d21-6b0fa3c2e7a1
+status: stable
+logsource:
+  product: zeek
+  service: snmp
+detection:
+  selection_version:
+    version: '2c'
+  filter_self:
+    id.orig_h|cidr:
+      - '10.90.10.0/24'   # legacy NMS excluded during burn-down
+  condition: selection_version and not filter_self
+falsepositives:
+  - legacy collectors pending decommission
+```
+
+The budget depends on how honestly the burn-down list is maintained. Where v2c decommissioning was wire-verified per device, the rule fires only on genuine findings -- a forgotten collector appearing after cutover is itself an incident.
+
+## What I would hunt next
+
+Trap receivers first: UDP 162 services accept unauthenticated trap PDUs on almost every NMS I have tested -- an attacker who reaches the receiver can inject a fabricated interface-down storm into the console the SOC watches, a deception primitive nobody prices. Then vendor-specific MIB subtrees: write views and config-carrying OIDs (PPP session credentials, DHCP bindings) that generic monitoring never exercises keep full access because views are built around what dashboards use. And the successor: gNMI/gRPC streaming telemetry is running through the identical deployment cycle, .
+
 On detection: the strongest signal in an environment migrating to v3 is simply SNMPv2c traffic volume -- any v2c packet on the wire after the cutover date is either a forgotten collector or an attacker, and there is no third option, which makes it one of the few near-false-positive-free detections in network monitoring. Mirror that discipline onto v3 itself: monitor for SNMP authentication failures (`authenticationFailure` traps, and the net-snmp `snmpd` log lines for unknown users) as a probe indicator, alert on any SNMP packet from sources outside the ACL, and treat the appearance of write-class OIDs in traffic (SET requests, `ccCopyEntry` activity) as an incident rather than an anomaly -- a monitoring system has no legitimate reason to reconfigure an agent.
 
 An agent that speaks two languages tells your whole inventory to whoever asks in the old one; the migration is finished when v2c no longer answers, not when v3 starts to.
