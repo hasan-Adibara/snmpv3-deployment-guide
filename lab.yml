@@ -1,0 +1,47 @@
+# Lab: reproduce the v2c-translation-tax audit from snmpv3-deployment-guide-poc.py
+# Run:   docker compose -f snmpv3-deployment-guide-lab.yml up -d
+# Then:  python v5-poc/snmpv3-deployment-guide-poc.py --host 127.0.0.1 --communities public,labcomm
+#        python v5-poc/snmpv3-deployment-guide-poc.py --audit snmpd.conf
+# Teardown: docker compose -f snmpv3-deployment-guide-lab.yml down
+#
+# The container runs net-snmp with BOTH languages answering on purpose -- that is the
+# misconfigured "migration" the README audits. The audited snmpd.conf is written to
+# ./snmpd.conf by the setup command below so the config-audit half runs against the
+# same shape of file.
+
+services:
+  snmp-agent:
+    image: zabbix/zabbix-snmpagent:alpine-6.0-latest
+    # Fallback image if the above is unavailable locally:
+    #   docker run --rm -p 1161:1161/udp zabbix/zabbix-snmpagent:alpine-6.0-latest
+    ports:
+      - "1161:1161/udp"
+    environment:
+      # v2c community left alive (the finding) alongside a v3 authPriv user
+      ZABBIX_SNMP_COMMUNITY: "labcomm"
+
+# One-shot setup commands (run after `up -d`):
+#
+#   # 1. Write the audit-target snmpd.conf with the classic half-finished migration:
+#   #    a v3 authPriv user, a scoped view, AND a leftover v2c community line.
+#   #    Note the rouser line is not bound to the view -- the audit must flag it.
+#   @'
+#   createUser snmpmon SHA labauthpass AES labprivpass
+#   rouser snmpmon authPriv
+#   view SYSVIEW included .1.3.6.1.2.1.1
+#   rocommunity labcomm
+#   '@ | Set-Content snmpd.conf      # PowerShell; bash: cat > snmpd.conf <<'EOF' ... EOF
+#
+#   # 2. Probe the live agent (map container port 1161 first):
+#   python v5-poc/snmpv3-deployment-guide-poc.py --host 127.0.0.1 --port 1161 --communities public,labcomm
+#
+#   # 3. Audit the config:
+#   python v5-poc/snmpv3-deployment-guide-poc.py --audit snmpd.conf
+#
+#   # 4. Offline sanity check (no docker needed):
+#   python v5-poc/snmpv3-deployment-guide-poc.py --selftest
+#
+# Expected result: step 2 shows NO ANSWER for public and ANSWER for labcomm (the old
+# language still works), step 3 flags the active rocommunity line and the unbound
+# user-to-view mapping. Removing the rocommunity line and re-probing is the
+# "v2c no longer answers" completion criterion from the README.
